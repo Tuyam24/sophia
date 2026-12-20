@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Test call · Sophia</title>
+<style>
+  :root { --bg:#f6f5f2; --card:#fff; --ink:#1d1d1b; --muted:#6b6a66; --line:#e4e2dc; --accent:#1f6f5c; --danger:#b3261e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#161615; --card:#1f1f1d; --ink:#ecebe7; --muted:#9d9b95; --line:#33322f; --accent:#4fb39a; --danger:#ef6b62; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 system-ui, -apple-system, sans-serif; }
+  main { max-width:640px; margin:40px auto; padding:0 20px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  p.sub { color:var(--muted); margin:0 0 24px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px; margin-bottom:16px; }
+  label { display:block; font-size:13px; color:var(--muted); margin-bottom:6px; }
+  .row { display:flex; gap:8px; align-items:center; }
+  input, select { flex:1; font:inherit; color:inherit; background:transparent; border:1px solid var(--line); border-radius:8px; padding:8px 10px; min-width:0; }
+  button { font:inherit; border:1px solid var(--line); background:transparent; color:inherit; border-radius:8px; padding:8px 14px; cursor:pointer; white-space:nowrap; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.danger { background:var(--danger); border-color:var(--danger); color:#fff; }
+  button:disabled { opacity:.5; cursor:default; }
+  .call { text-align:center; padding:28px 20px; }
+  .call button { font-size:17px; padding:12px 28px; border-radius:999px; }
+  #status { color:var(--muted); margin-top:12px; min-height:1.5em; }
+  .meter { height:6px; background:var(--line); border-radius:3px; overflow:hidden; margin:16px auto 0; max-width:240px; }
+  .meter div { height:100%; width:0; background:var(--accent); transition:width .08s; }
+  .msg { padding:8px 12px; border-radius:10px; margin:6px 0; max-width:85%; }
+  .msg.user { background:var(--line); margin-left:auto; }
+  .msg.assistant { border:1px solid var(--line); }
+  .hint { color:var(--muted); font-size:13px; margin-top:8px; }
+  h2 { font-size:15px; margin:0 0 10px; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Test call</h1>
+  <p class="sub">Talk to a store's receptionist through your microphone. It uses the same voice, prompt and tools as a phone call.</p>
+
+  <div class="card">
+    <label for="key">Admin API key (ADMIN_API_KEY in .env)</label>
+    <div class="row">
+      <input id="key" type="password" placeholder="change-me" autocomplete="off">
+      <button id="load">Load stores</button>
+    </div>
+    <div style="margin-top:14px">
+      <label for="store">Store</label>
+      <div class="row">
+        <select id="store" disabled><option>Load stores first</option></select>
+        <button id="demo" disabled>Create demo store</button>
+      </div>
+      <div class="hint" id="storeHint"></div>
+    </div>
+  </div>
+
+  <div class="card call">
+    <button id="call" class="primary" disabled>Start call</button>
+    <div class="meter"><div id="level"></div></div>
+    <div id="status">Use headphones so the receptionist doesn't hear itself.</div>
+  </div>
+
+  <div class="card hidden" id="result">
+    <h2>Call log</h2>
+    <div id="summary" class="hint"></div>
+    <div id="transcript"></div>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const keyInput = $("key"), storeSel = $("store"), callBtn = $("call"), statusEl = $("status");
+keyInput.value = localStorage.getItem("adminKey") || "";
+
+let stores = [];
+let ending = false, ws = null, ctx = null, micStream = null, micNode = null, playTime = 0, sources = [];
+
+function setStatus(t) { statusEl.textContent = t; }
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, { ...opts, headers: { "x-api-key": keyInput.value, "content-type": "application/json", ...(opts.headers || {}) } });
+  if (!r.ok) throw new Error(r.status === 401 ? "Wrong API key" : `${r.status}: ${await r.text()}`);
+  return r.json();
+}
+
+async function loadStores(selectId) {
+  localStorage.setItem("adminKey", keyInput.value);
+  try {
+    stores = await api("/api/tenants");
+  } catch (e) { $("storeHint").textContent = e.message; return; }
+  storeSel.innerHTML = "";
+  for (const t of stores) {
+    const o = document.createElement("option");
+    o.value = t.id;
+    o.textContent = `${t.name} · ${t.language} · ${t.engine}/${t.voice_provider}:${t.voice_id}`;
+    storeSel.appendChild(o);
+  }
+  if (selectId) storeSel.value = selectId;
+  storeSel.disabled = !stores.length;
+  $("demo").disabled = false;
+  callBtn.disabled = !stores.length;
+  $("storeHint").textContent = stores.length ? "" : "No stores yet. Create a demo store to try it out.";
+}
+
+$("load").onclick = () => loadStores();
+
+$("demo").onclick = async () => {
+  try {
+    const t = await api("/api/tenants", { method: "POST", body: JSON.stringify({
+      name: "Sharma Electronics", business_type: "electronics store",
+      description: "Mobile phones, laptops, accessories and repairs",
+      address: "MG Road, Bengaluru", hours: { "mon-sat": "10:00-21:00", "sun": "closed" },
+      language: "hinglish", engine: "cascaded", voice_provider: "sarvam", voice_id: "priya",
+      enabled_tools: ["take_message", "check_availability", "book_appointment", "find_appointments", "reschedule_appointment", "cancel_appointment", "end_call"],
+    })});
+    await api(`/api/tenants/${t.id}/knowledge`, { method: "POST", body: JSON.stringify([
+      { question: "Do you repair phones?", answer: "Yes, same-day screen repair from Rs 1500." },
+      { question: "Do you have EMI?", answer: "Yes, no-cost EMI on cards from HDFC, ICICI and SBI above Rs 10,000." },
+    ])});
+    await loadStores(t.id);
+  } catch (e) { $("storeHint").textContent = e.message; }
+};
+
+// Mic capture: downsample to 16 kHz PCM16 in 20 ms chunks.
+const CAPTURE_WORKLET = `
+class Capture extends AudioWorkletProcessor {
+  constructor() { super(); this.ratio = sampleRate / 16000; this.pos = 0; this.buf = []; }
+  process(inputs) {
+    const ch = inputs[0][0];
+    if (!ch) return true;
+    let sum = 0;
+    for (; this.pos < ch.length; this.pos += this.ratio) {
+      const i = Math.floor(this.pos), f = this.pos - i;
+      const s = ch[i] * (1 - f) + (ch[i + 1] ?? ch[i]) * f;
+      this.buf.push(s);
+    }
+    this.pos -= ch.length;
+    for (const s of ch) sum += s * s;
+    if (this.buf.length >= 320) {
+      const out = new Int16Array(this.buf.length);
+      for (let i = 0; i < this.buf.length; i++) out[i] = Math.max(-1, Math.min(1, this.buf[i])) * 0x7fff;
+      this.port.postMessage({ pcm: out.buffer, level: Math.sqrt(sum / ch.length) }, [out.buffer]);
+      this.buf = [];
+    }
+    return true;
+  }
+}
+registerProcessor("capture", Capture);`;
+
+function playPcm(buf) {
+  if (!ctx) return;
+  const pcm = new Int16Array(buf);
+  if (!pcm.length) return;
+  const audio = ctx.createBuffer(1, pcm.length, 24000);
+  const ch = audio.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 0x8000;
+  const src = ctx.createBufferSource();
+  src.buffer = audio;
+  src.connect(ctx.destination);
+  playTime = Math.max(playTime, ctx.currentTime + 0.05);
+  src.start(playTime);
+  playTime += audio.duration;
+  sources.push(src);
+  src.onended = () => { sources = sources.filter((s) => s !== src); };
+}
+
+function clearPlayback() {
+  for (const s of sources) { try { s.stop(); } catch {} }
+  sources = [];
+  playTime = 0;
+}
+
+async function startCall() {
+  const tenantId = storeSel.value;
+  callBtn.disabled = true;
+  ending = false;
+  $("result").classList.add("hidden");
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  } catch (e) {
+    setStatus("Microphone blocked. Allow mic access for localhost and try again.");
+    callBtn.disabled = false;
+    return;
+  }
+  ctx = new AudioContext();
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([CAPTURE_WORKLET], { type: "application/javascript" })));
+  micNode = new AudioWorkletNode(ctx, "capture");
+  ctx.createMediaStreamSource(micStream).connect(micNode);
+
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws/test/${tenantId}?key=${encodeURIComponent(keyInput.value)}`);
+  ws.binaryType = "arraybuffer";
+  setStatus("Connecting…");
+
+  micNode.port.onmessage = ({ data }) => {
+    $("level").style.width = Math.min(100, data.level * 400) + "%";
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(data.pcm);
+  };
+  ws.onopen = () => {
+    setStatus("Connected. The receptionist will greet you, then just talk.");
+    callBtn.textContent = "End call";
+    callBtn.className = "danger";
+    callBtn.disabled = false;
+  };
+  ws.onmessage = ({ data }) => {
+    if (typeof data !== "string") return playPcm(data);
+    const msg = JSON.parse(data);
+    if (msg.type === "clear") clearPlayback();
+    if (msg.type === "error") { ending = true; endCall("The receptionist hit a problem: " + msg.message); }
+    if (msg.type === "end" && !ending) ending = true, setTimeout(() => endCall("The receptionist ended the call."), Math.max(0, (playTime - ctx.currentTime) * 1000) + 300);
+  };
+  ws.onclose = (e) => {
+    if (ending) return; // the goodbye is still playing; the timer above ends the call
+    if (e.code === 4401) return endCall("Wrong API key.");
+    if (e.code === 4404) return endCall("Store not found.");
+    endCall("Call ended.");
+  };
+}
+
+async function endCall(reason) {
+  if (!ctx) return;
+  if (ws && ws.readyState <= WebSocket.OPEN) ws.close();
+  ws = null;
+  clearPlayback();
+  micStream?.getTracks().forEach((t) => t.stop());
+  await ctx.close();
+  ctx = null;
+  $("level").style.width = "0";
+  callBtn.textContent = "Start call";
+  callBtn.className = "primary";
+  callBtn.disabled = false;
+  setStatus(reason || "Call ended.");
+  setTimeout(showLog, 1500); // the server saves the call log just after the socket closes
+}
+
+async function showLog() {
+  try {
+    const [log] = await api(`/api/tenants/${storeSel.value}/calls?limit=1`);
+    if (!log) return;
+    $("summary").textContent = `${log.duration_seconds}s · ${log.status}` + (log.summary ? ` · ${log.summary}` : "");
+    const box = $("transcript");
+    box.innerHTML = "";
+    for (const turn of log.transcript) {
+      const d = document.createElement("div");
+      d.className = `msg ${turn.role}`;
+      d.textContent = turn.text;
+      box.appendChild(d);
+    }
+    $("result").classList.remove("hidden");
+  } catch {}
+}
+
+callBtn.onclick = () => (ws ? endCall("Call ended.") : startCall());
+if (keyInput.value) loadStores();
+</script>
+</body>
+</html>
